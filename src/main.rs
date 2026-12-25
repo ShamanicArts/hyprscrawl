@@ -1,9 +1,11 @@
 #![cfg_attr(target_os = "linux", allow(dead_code))]
+mod agent_context;
 mod audio;
 mod autocrop;
 mod autocrop_lab;
 #[cfg_attr(target_os = "linux", path = "linux/capture.rs")]
 mod capture;
+mod command_transcriber;
 mod delivery;
 mod export;
 mod handoff;
@@ -14,6 +16,7 @@ mod hold;
 #[cfg_attr(target_os = "linux", path = "linux/icons.rs")]
 mod icons;
 mod inbox;
+mod ingest_http;
 mod keyframes;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -51,7 +54,7 @@ use crate::model::{
     Stroke, TargetFrame, TargetInfo, TranscriptData, TranscriptSegment, WordTiming,
     keyframe_budget, parse_clock_ms,
 };
-use crate::render::{render_contact_sheet, render_synthetic_demo_frame};
+use crate::render::render_synthetic_demo_frame;
 use crate::sketch::{marks_of, summary_markdown};
 
 #[derive(Parser)]
@@ -66,24 +69,48 @@ struct Cli {
 }
 
 fn parse_engine(name: &str) -> Result<crate::transcribe::Engine, String> {
-    crate::transcribe::Engine::parse(name).ok_or_else(|| "expected `apple` or `hex`".to_owned())
+    crate::transcribe::Engine::parse(name)
+        .ok_or_else(|| "expected `apple`, `hex` or `command`".to_owned())
 }
 
 /// `scrawl hex status`: connection, models and what the next recording would use.
 fn hex_status() {
     let preferred = transcribe::Engine::configured();
     println!("Preferred transcriber: {}", preferred.name());
+    // Never runs the program; argv is not printed.
+    let command = handoff::transcribe_command();
+    if preferred == transcribe::Engine::Command {
+        match &command {
+            Ok(program) => println!("Command: {}", program.name()),
+            Err(unusable) => println!("Command: not usable ({unusable})"),
+        }
+    }
+    let next = |hex_model: Option<&str>| match (preferred, hex_model, &command) {
+        (transcribe::Engine::Command, _, Ok(program)) => format!("Command ({})", program.name()),
+        (transcribe::Engine::Hex, Some(model), _) => format!("Hex ({model})"),
+        _ => transcribe::LOCAL_ENGINE_TITLE.to_owned(),
+    };
     let configured = handoff::hex_model();
     println!(
         "Hex model setting: {}",
         configured.as_deref().unwrap_or("(automatic)")
     );
-    println!("Discovery file: {}", hex::discovery_path().display());
-    let status = match hex::status() {
-        Ok(status) => status,
+    let paths = hex::discovery_paths();
+    let status = match hex::Client::connect_any(&paths)
+        .and_then(|(client, path)| Ok((client.status()?, path)))
+    {
+        Ok((status, path)) => {
+            println!("Discovery file: {}", path.display());
+            status
+        }
         Err(error) => {
+            let tried: Vec<_> = paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            println!("Discovery files tried: {}", tried.join(", "));
             println!("Hex: not connected ({error:#})");
-            println!("Next recording uses: Apple Speech");
+            println!("Next recording uses: {}", next(None));
             return;
         }
     };
@@ -101,13 +128,7 @@ fn hex_status() {
         "Hex model in use: {}",
         chosen.as_deref().unwrap_or("none ready")
     );
-    println!(
-        "Next recording uses: {}",
-        match (preferred, chosen) {
-            (transcribe::Engine::Hex, Some(model)) => format!("Hex ({model})"),
-            _ => "Apple Speech".to_owned(),
-        }
-    );
+    println!("Next recording uses: {}", next(chosen.as_deref()));
 }
 
 #[derive(Subcommand)]
@@ -205,9 +226,12 @@ enum Command {
         /// Copy the summary to the clipboard.
         #[arg(long)]
         clipboard: bool,
-        /// Transcribe with `apple` or `hex` instead of the configured transcriber.
+        /// Transcribe with `apple`, `hex` or `command` instead of the configured transcriber.
         #[arg(long, value_parser = parse_engine)]
         transcriber: Option<crate::transcribe::Engine>,
+        /// Turn an experiment on for this reprocess (e.g. `agentContext`). Repeatable.
+        #[arg(long = "experiment", value_name = "NAME")]
+        experiments: Vec<String>,
     },
     /// List cabled iPhones and iPads that can be captured.
     Devices,
@@ -223,9 +247,12 @@ enum Command {
         /// captures) to benchmark finish-to-done wall clock.
         #[arg(long, hide = true)]
         bench: Option<u32>,
-        /// Transcribe with `apple` or `hex` instead of the configured transcriber.
+        /// Transcribe with `apple`, `hex` or `command` instead of the configured transcriber.
         #[arg(long, value_parser = parse_engine)]
         transcriber: Option<crate::transcribe::Engine>,
+        /// Turn an experiment on for this reprocess (e.g. `agentContext`). Repeatable.
+        #[arg(long = "experiment", value_name = "NAME")]
+        experiments: Vec<String>,
     },
     /// Motion lab: replay the capsule's states on a fixed timeline with nothing captured, for
     /// traces (`--trace`, motion-lint's format), screen recordings and tuning.
@@ -251,9 +278,16 @@ enum Command {
         /// Path to `.scrawl` bundle directory, `scrawl.json`, or `latest`.
         #[arg(default_value = "latest")]
         bundle: PathBuf,
-        /// Emit raw `scrawl.json` instead of `summary.md`.
+        /// Emit raw `scrawl.json` instead of `summary.md` (with `--marks`, the marks as JSON).
         #[arg(long)]
         json: bool,
+        /// List the marks: keyframe, number as the summary shows it (✎②), time, shape, what it
+        /// was drawn on, and id, for `scrawl zoom --mark`.
+        #[arg(long)]
+        marks: bool,
+        /// Turn an experiment on for this summary (e.g. `agentContext`). Repeatable.
+        #[arg(long = "experiment", value_name = "NAME")]
+        experiments: Vec<String>,
     },
     /// Extract a dense burst of frames from a `.scrawl` bundle's time range (`M:SS` or seconds).
     Frames {
@@ -269,16 +303,24 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         fps: u32,
     },
-    /// Zoom into one moment: a dense contact sheet of frames around a time or a spoken phrase,
-    /// with the bundle's ink and touches drawn in and each frame's time, plus what was said.
+    /// Zoom into one moment: a dense contact sheet of frames around a time, a spoken phrase, or a
+    /// mark, with the bundle's ink and touches drawn in and each frame's time, plus what was said.
     Zoom {
         /// Path to `.scrawl` bundle directory or `latest`.
         #[arg(default_value = "latest")]
         bundle: PathBuf,
         /// The moment: a time (`0:12`, `12.5`) or a phrase from the narration ("width changes").
+        #[arg(long, required_unless_present = "mark", conflicts_with = "mark")]
+        at: Option<String>,
+        /// A mark, centred with its ink drawn: its number in the summary (`2` for ✎②) or its id
+        /// (`m2`). `scrawl inspect --marks` lists them.
         #[arg(long)]
-        at: String,
-        /// Seconds of video to cover (a quarter before the moment, the rest after).
+        mark: Option<String>,
+        /// The keyframe whose ✎① ✎② `--mark` counts (`--frame 2` for #2), when several have one.
+        #[arg(long, requires = "mark")]
+        frame: Option<usize>,
+        /// Seconds of video to cover (a quarter before the moment, the rest after; for a mark, at
+        /// least the whole mark, centred).
         #[arg(long, default_value_t = 2.0)]
         span: f64,
         /// Frames in the sheet.
@@ -475,7 +517,12 @@ enum Command {
         #[arg(long)]
         no_opencode: bool,
     },
+    /// Print the agent skill that teaches coding agents to read captures and use this CLI.
+    Skill,
 }
+
+/// `skills/scrawl/SKILL.md`, the agent guide for reading Scrawl bundles.
+const SKILL: &str = include_str!("../skills/scrawl/SKILL.md");
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -1087,8 +1134,8 @@ pub fn build_bundle_from_parts(
     let (full_sheet, contact_sheet) = std::thread::scope(|scope| {
         let full_handle = cropped
             .as_ref()
-            .map(|(_, full)| scope.spawn(|| render_contact_sheet(&bundle, full)));
-        let sheet = render_contact_sheet(&bundle, &annotated_frames);
+            .map(|(_, full)| scope.spawn(|| render::render_contact_sheet_for_duration(duration_ms, full)));
+        let sheet = render::render_contact_sheet_for_duration(duration_ms, &annotated_frames);
         (full_handle.map(|h| h.join().unwrap()), sheet)
     });
     render::stamp_keyframe_badges(&mut annotated_frames);
@@ -1321,6 +1368,7 @@ pub fn generate_demo_bundle(out: Option<PathBuf>) -> Result<(PathBuf, ScrawlBund
             WordTiming { t0: 7_800, t1: 9_400, text: "feels too tight.".into() },
         ],
         estimated: false,
+        missing: None,
     };
 
     build_bundle_from_parts(
@@ -1454,7 +1502,11 @@ fn main() -> Result<()> {
             out,
             clipboard,
             transcriber,
+            experiments,
         } => {
+            for name in &experiments {
+                handoff::enable_experiment(name);
+            }
             if let Some(engine) = transcriber {
                 transcribe::set_override(engine);
             }
@@ -1476,7 +1528,11 @@ fn main() -> Result<()> {
             out,
             bench,
             transcriber,
+            experiments,
         } => {
+            for name in &experiments {
+                handoff::enable_experiment(name);
+            }
             if let Some(engine) = transcriber {
                 transcribe::set_override(engine);
             }
@@ -1762,9 +1818,29 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Inspect { bundle, json } => {
+        Command::Inspect {
+            bundle,
+            json,
+            marks,
+            experiments,
+        } => {
+            for name in &experiments {
+                handoff::enable_experiment(name);
+            }
             let (dir, loaded) = handoff::load_bundle(&bundle)?;
-            if json {
+            if marks {
+                let entries = agent_context::mark_entries(&loaded);
+                if json {
+                    let list: Vec<_> = entries.iter().map(|e| e.json()).collect();
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else if entries.is_empty() {
+                    println!("No marks");
+                } else {
+                    for entry in &entries {
+                        println!("{}", entry.line());
+                    }
+                }
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&loaded)?);
             } else {
                 print!("{}", summary_markdown(&loaded, &dir));
@@ -1779,7 +1855,7 @@ fn main() -> Result<()> {
             let captures = captures.unwrap_or_else(handoff::default_captures_dir);
             let policy = retention::Policy::load();
             let ahead = Duration::from_secs_f64(days_ahead.max(0.0) * 86_400.0);
-            let (actions, report) = retention::run_pass(&captures, &policy, dry_run, ahead);
+            let (actions, report) = retention::run_pass(&captures, &policy, dry_run, ahead, true);
             for action in &actions {
                 let line = match action {
                     retention::Action::TrashMedia { bundle, .. } => {
@@ -1871,13 +1947,23 @@ fn main() -> Result<()> {
         Command::Zoom {
             bundle,
             at,
+            mark,
+            frame,
             span,
             frames,
             full,
         } => {
             let (dir, loaded) = handoff::load_bundle(&bundle)?;
             ensure!(span.is_finite() && span > 0.0, "--span must be positive");
-            let sheet = zoom::zoom(&dir, &loaded, &at, (span * 1_000.0) as u64, frames, !full)?;
+            let focus = if let Some(query) = &mark {
+                let entry =
+                    agent_context::find_mark(&loaded, query, frame).map_err(anyhow::Error::msg)?;
+                println!("{}", entry.line());
+                zoom::Focus::Mark(entry)
+            } else {
+                zoom::Focus::At(at.as_deref().context("Pass --at or --mark")?)
+            };
+            let sheet = zoom::zoom(&dir, &loaded, focus, (span * 1_000.0) as u64, frames, !full)?;
             println!("{}", sheet.path.display());
             println!(
                 "{} → {}, {} frames: {}",
@@ -2088,6 +2174,10 @@ fn main() -> Result<()> {
             usb,
             no_opencode,
         } => phone::run_ingest_server(port, usb, no_opencode),
+        Command::Skill => {
+            print!("{SKILL}");
+            Ok(())
+        }
     }
 }
 

@@ -7,14 +7,76 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::ScrawlBundle;
 
+/// Where captures go: `SCRAWL_CAPTURES_DIR`, else `"capturesDir"` in `config.json`, else
+/// `builtin_captures_dir`. Tests never see the config file.
 pub fn default_captures_dir() -> PathBuf {
-    std::env::var_os("SCRAWL_CAPTURES_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("Library/Application Support/scrawl/captures")
-        })
+    if let Some(dir) = std::env::var_os("SCRAWL_CAPTURES_DIR") {
+        return PathBuf::from(dir);
+    }
+    let configured = if cfg!(test) {
+        None
+    } else {
+        config().captures_dir
+    };
+    configured
+        .as_deref()
+        .and_then(configured_captures_dir)
+        .filter(|dir| usable_captures_dir(dir))
+        .unwrap_or_else(builtin_captures_dir)
+}
+
+/// The OS default captures folder before any `"capturesDir"` override.
+pub fn builtin_captures_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("scrawl/captures")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library/Application Support/scrawl/captures")
+    }
+}
+
+/// A chosen folder that exists (or can be made) and takes writes; otherwise it's logged once and
+/// the built-in folder is used, so a capture is never lost to a missing or unplugged drive.
+fn usable_captures_dir(dir: &Path) -> bool {
+    let usable = fs::create_dir_all(dir).is_ok()
+        && fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && !meta.permissions().readonly());
+    if !usable {
+        log_config_once(format!(
+            "config.json: \"capturesDir\" {} can't be used (missing or not writable); captures go to {}",
+            dir.display(),
+            builtin_captures_dir().display()
+        ));
+    }
+    usable
+}
+
+/// A `"capturesDir"` value as a folder: `~` is the home folder, and only an absolute path counts
+/// (anything else is logged and skipped, so captures never land relative to the app's cwd).
+pub fn configured_captures_dir(value: &str) -> Option<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let path = match value.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            dirs::home_dir()?.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(value),
+    };
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        log_config_once(format!(
+            "config.json: ignoring \"capturesDir\": {value} is not an absolute path"
+        ));
+        None
+    }
 }
 
 pub fn resolve_bundle_dir(path_or_id: &Path) -> Result<PathBuf> {
@@ -319,13 +381,107 @@ pub struct Config {
     /// Feature flag: shows **Export Last Capture as Video…** in the menu (default off).
     #[serde(default)]
     pub video_export: Option<bool>,
-    /// `"apple"` (default) or `"hex"`: which engine transcribes recordings (`transcribe`).
+    /// `"apple"` (default), `"hex"` or `"command"`: which engine transcribes recordings
+    /// (`transcribe`). The command's own keys are read by `transcribe_command`, not here, so a
+    /// malformed one can't reset this struct.
     #[serde(default)]
     pub transcriber: Option<String>,
     /// The Hex model to use when `transcriber` is `"hex"` (default: the first ready one of
     /// `hex::PREFERRED_MODELS`).
     #[serde(default)]
     pub hex_model: Option<String>,
+    /// Hex language code (`"en"` by default, `"auto"` for model language detection).
+    #[serde(default)]
+    pub hex_language: Option<String>,
+    /// Experimental features (`{"agentContext": true}`); read leniently so a stray value never
+    /// fails the file.
+    #[serde(default, deserialize_with = "lenient_experiments")]
+    pub experiments: std::collections::BTreeMap<String, bool>,
+    /// Where new captures go (`default_captures_dir`); absent keeps the built-in folder.
+    #[serde(default)]
+    pub captures_dir: Option<String>,
+}
+
+/// `true`/`false`, `"yes"`/`"on"`/`"1"` and their opposites, or a number (non-zero is on). Other
+/// values are skipped and logged once, as is an `experiments` that isn't an object.
+fn lenient_experiments<'de, D>(
+    deserializer: D,
+) -> std::result::Result<std::collections::BTreeMap<String, bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde_json::Value;
+    let value = Value::deserialize(deserializer)?;
+    let mut out = std::collections::BTreeMap::new();
+    let Value::Object(map) = value else {
+        if !value.is_null() {
+            log_config_once(format!(
+                "config.json: ignoring \"experiments\": {value} (expected an object)"
+            ));
+        }
+        return Ok(out);
+    };
+    for (name, value) in map {
+        let on = match &value {
+            Value::Bool(b) => Some(*b),
+            Value::Number(n) => n.as_f64().map(|n| n != 0.0),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" => Some(true),
+                "false" | "no" | "off" | "0" | "" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        };
+        match on {
+            Some(on) => {
+                out.insert(name, on);
+            }
+            None => log_config_once(format!(
+                "config.json: ignoring experiment \"{name}\": {value} (expected true or false)"
+            )),
+        }
+    }
+    Ok(out)
+}
+
+/// Config problems are logged once per process, not on every read.
+fn log_config_once(message: String) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !seen.contains(&message) {
+        crate::capture::scrawl_log(&message);
+        seen.push(message);
+    }
+}
+
+/// More of what Scrawl already knows in the summary: marks, shortcuts, drags and windows inline
+/// at their time, numbered marks on shared frames, where a screen changed.
+pub const AGENT_CONTEXT: &str = "agentContext";
+
+static EXPERIMENT_OVERRIDES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Turns an experiment on for this process (`scrawl inspect/reprocess --experiment <name>`).
+pub fn enable_experiment(name: &str) {
+    EXPERIMENT_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(name.to_owned());
+}
+
+/// Whether an experiment is on: `"experiments": {"<name>": true}` in `config.json`, or
+/// `enable_experiment` in this process. Off by default; tests see only `enable_experiment`.
+pub fn experiment(name: &str) -> bool {
+    let overridden = EXPERIMENT_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|n| n == name);
+    if overridden || cfg!(test) {
+        return overridden;
+    }
+    config().experiments.get(name).copied().unwrap_or(false)
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -341,8 +497,32 @@ pub fn default_config_path() -> PathBuf {
 pub fn load_config_from(path: &Path) -> Config {
     fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .map(config_from_value)
         .unwrap_or_default()
+}
+
+/// The config in `value`. A key whose value doesn't fit (`"autoSend": "maybe"`) is dropped and
+/// logged on its own, so one bad setting never resets the others to their defaults.
+fn config_from_value(value: serde_json::Value) -> Config {
+    let serde_json::Value::Object(map) = value else {
+        return Config::default();
+    };
+    if let Ok(config) = serde_json::from_value(serde_json::Value::Object(map.clone())) {
+        return config;
+    }
+    // Add keys one at a time, keeping each only if everything so far still reads.
+    let mut kept = serde_json::Map::new();
+    for (key, value) in map {
+        kept.insert(key.clone(), value.clone());
+        if let Err(error) =
+            serde_json::from_value::<Config>(serde_json::Value::Object(kept.clone()))
+        {
+            kept.remove(&key);
+            log_config_once(format!("config.json: ignoring \"{key}\": {error}"));
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(kept)).unwrap_or_default()
 }
 
 fn config() -> Config {
@@ -448,6 +628,22 @@ pub fn hex_model() -> Option<String> {
         .hex_model
         .map(|model| model.trim().to_owned())
         .filter(|model| !model.is_empty())
+}
+
+/// The configured Hex language code (`hexLanguage`), defaulting to `"en"`.
+pub fn hex_language() -> String {
+    config()
+        .hex_language
+        .as_deref()
+        .and_then(crate::hex::language_code)
+        .unwrap_or_else(|| crate::hex::DEFAULT_LANGUAGE.to_owned())
+}
+
+/// The configured command transcriber (`transcribeCommand` and `transcribeTimeoutSeconds`),
+/// read directly from `config.json` rather than through `Config`.
+pub fn transcribe_command()
+-> std::result::Result<crate::command_transcriber::Program, crate::command_transcriber::Unusable> {
+    crate::command_transcriber::Program::load_from(&default_config_path())
 }
 
 /// Sets one top-level key in `path`, keeping the rest (and its `0600` mode, since it holds the
@@ -1339,6 +1535,40 @@ mod tests {
         let cfg_after = load_config_from(&missing);
         assert_eq!(cfg_after.ingest_token.as_deref(), Some(token.as_str()));
         assert!(cfg_after.usb_apps.is_empty());
+    }
+
+    #[test]
+    fn one_bad_config_key_does_not_reset_the_rest() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("config.json");
+        fs::write(
+            &path,
+            br#"{"transcriber":"hex","autoSend":"maybe","experiments":{"agentContext":"yes","broken":[]},"capturesDir":"/tmp/caps"}"#,
+        )
+        .unwrap();
+        let cfg = load_config_from(&path);
+        assert_eq!(cfg.transcriber.as_deref(), Some("hex"));
+        assert_eq!(cfg.auto_send, None);
+        assert_eq!(cfg.experiments.get("agentContext"), Some(&true));
+        assert!(!cfg.experiments.contains_key("broken"));
+        assert_eq!(cfg.captures_dir.as_deref(), Some("/tmp/caps"));
+    }
+
+    #[test]
+    fn captures_dir_accepts_absolute_and_home_paths_and_refuses_unusable() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(
+            configured_captures_dir("~/ScrawlCaptures"),
+            Some(home.join("ScrawlCaptures"))
+        );
+        assert_eq!(configured_captures_dir("relative/path"), None);
+        assert_eq!(configured_captures_dir("   "), None);
+
+        let fixture = Fixture::new();
+        let file = fixture.0.join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(!usable_captures_dir(&file.join("inside")));
+        assert!(usable_captures_dir(&fixture.0.join("new-folder")));
     }
 }
 

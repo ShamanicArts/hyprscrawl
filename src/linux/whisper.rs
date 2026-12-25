@@ -258,6 +258,7 @@ pub fn parse(raw: &[u8], model_name: &str, dtw_shift_ms: i64) -> Result<Transcri
         text,
         segments,
         estimated: !measured,
+        missing: None,
         words,
     })
 }

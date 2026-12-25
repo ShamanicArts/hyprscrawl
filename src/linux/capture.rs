@@ -195,6 +195,10 @@ pub fn scrawl_log(msg: impl AsRef<str>) {
         .as_millis();
     let line = format!("[{ts}] {}\n", msg.as_ref());
     eprint!("{line}");
+    // Tests log fixture failures on purpose; keep them out of the user's real log.
+    if cfg!(test) {
+        return;
+    }
     let dir = log_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(mut f) = std::fs::OpenOptions::new()

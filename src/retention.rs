@@ -40,9 +40,15 @@ const SHRINK_EDGE: u32 = crate::phone::PHONE_FRAME_EDGE;
 const SHRINK_ABOVE_BPS: u64 = 6_000_000;
 /// How long after a capture its video is shrunk, so pasting and sending go first.
 const SHRINK_DELAY: Duration = Duration::from_secs(60);
-/// A daily pass shrinks bundles left alone this long (a capture whose shrink was missed, or one
-/// copied from another Mac).
+/// The daily shrink sweep picks up bundles left alone this long (a capture whose shrink was
+/// missed, or one copied from another Mac).
 const SHRINK_SETTLE_MS: u64 = 10 * 60 * 1000;
+/// How often cleanup runs. Hourly, so media goes within an hour of `mediaDays`, not a day late.
+const PASS_EVERY: Duration = Duration::from_secs(3600);
+/// How often a pass also re-encodes missed iPhone videos (each try can take a while).
+const SHRINK_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// Made from the heavy media (`scrawl zoom` sheets and frame ranges), so it goes with it.
+const DERIVED_MEDIA: [&str; 1] = ["zoom"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -300,6 +306,7 @@ pub fn plan(captures: &Path, policy: &Policy, now: SystemTime) -> Vec<Action> {
         if due(policy.media_days) {
             let items: Vec<PathBuf> = crate::handoff::HEAVY_MEDIA
                 .iter()
+                .chain(&DERIVED_MEDIA)
                 .map(|rel| dir.join(rel))
                 .filter(|p| p.exists())
                 .collect();
@@ -580,6 +587,7 @@ pub fn run_pass(
     policy: &Policy,
     dry_run: bool,
     ahead: Duration,
+    shrink: bool,
 ) -> (Vec<Action>, Report) {
     let now = SystemTime::now();
     let actions = plan(captures, policy, now + ahead);
@@ -587,7 +595,7 @@ pub fn run_pass(
         return (actions, Report::default());
     }
     sweep_leftovers(captures, now);
-    let report = apply(&actions, policy, &trash, true);
+    let report = apply(&actions, policy, &trash, shrink);
     if report != Report::default() {
         scrawl_log(format!(
             "retention: media of {} bundle(s) and {} whole bundle(s) to the Trash, {} video(s) shrunk, {} freed, {} error(s)",
@@ -667,9 +675,9 @@ pub fn after_phone_capture(bundle: &Path) {
 
 fn worker(jobs: &flume::Receiver<Job>) {
     lower_priority();
-    let captures = crate::handoff::default_captures_dir();
     let mut next_pass = Instant::now() + Duration::from_secs(90);
     let mut last_pass: Option<SystemTime> = None;
+    let mut last_shrink: Option<SystemTime> = None;
     let mut shrinks: Vec<(Instant, Instant, PathBuf)> = Vec::new();
     loop {
         let now = Instant::now();
@@ -681,7 +689,7 @@ fn worker(jobs: &flume::Receiver<Job>) {
             .unwrap_or(next_pass);
         match jobs.recv_timeout(
             wake.saturating_duration_since(now)
-                .min(Duration::from_secs(3600)),
+                .min(PASS_EVERY),
         ) {
             Ok(Job::Pass) => next_pass = Instant::now() + Duration::from_secs(5),
             Ok(Job::Shrink(dir)) => {
@@ -708,29 +716,38 @@ fn worker(jobs: &flume::Receiver<Job>) {
             }
         }
         shrinks = later;
-        // The Mac sleeps through `Instant`s, so the daily pass also goes by the wall clock.
-        let day_passed = last_pass.is_none_or(|at| {
-            SystemTime::now().duration_since(at).unwrap_or_default()
-                >= Duration::from_secs(24 * 3600)
+        // Sleep pauses `Instant`s, so the hourly pass also goes by the wall clock.
+        let pass_due = last_pass.is_none_or(|at| {
+            SystemTime::now().duration_since(at).unwrap_or_default() >= PASS_EVERY
         });
-        if Instant::now() >= next_pass || (last_pass.is_some() && day_passed) {
+        if Instant::now() >= next_pass || (last_pass.is_some() && pass_due) {
             if recording() {
                 next_pass = Instant::now() + Duration::from_secs(60);
                 continue;
             }
+            let captures = crate::handoff::default_captures_dir();
             let policy = Policy::load();
-            let (actions, report) = run_pass(&captures, &policy, false, Duration::ZERO);
-            scrawl_log(format!(
-                "retention: pass over {} ({} action(s), policy {:?}/{:?} days), {} now",
-                captures.display(),
-                actions.len(),
-                policy.media_days,
-                policy.bundle_days,
-                format_bytes(captures_size(&captures)),
-            ));
+            let shrink = last_shrink.is_none_or(|at| {
+                SystemTime::now().duration_since(at).unwrap_or_default() >= SHRINK_EVERY
+            });
+            let (actions, report) = run_pass(&captures, &policy, false, Duration::ZERO, shrink);
+            if shrink {
+                last_shrink = Some(SystemTime::now());
+            }
+            // Hourly passes that find nothing stay out of the log after the first.
+            if last_pass.is_none() || !actions.is_empty() {
+                scrawl_log(format!(
+                    "retention: pass over {} ({} action(s), policy {:?}/{:?} days), {} now",
+                    captures.display(),
+                    actions.len(),
+                    policy.media_days,
+                    policy.bundle_days,
+                    format_bytes(captures_size(&captures)),
+                ));
+            }
             let _ = report;
             last_pass = Some(SystemTime::now());
-            next_pass = Instant::now() + Duration::from_secs(24 * 3600);
+            next_pass = Instant::now() + PASS_EVERY;
         }
     }
 }
@@ -887,6 +904,7 @@ mod tests {
         bundle(&tmp.0, "scrawl-week", 3.0, false);
         let old = bundle(&tmp.0, "scrawl-old", 8.0, false);
         std::fs::create_dir_all(old.join("frames-full")).unwrap();
+        std::fs::create_dir_all(old.join("zoom")).unwrap();
         let ancient = bundle(&tmp.0, "scrawl-ancient", 31.0, false);
         assert_eq!(
             planned(&tmp.0, &Policy::default()),
@@ -897,7 +915,8 @@ mod tests {
                     items: vec![
                         old.join("recording.mp4"),
                         old.join("audio.wav"),
-                        old.join("frames-full")
+                        old.join("frames-full"),
+                        old.join("zoom"),
                     ],
                 },
             ]

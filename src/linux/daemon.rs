@@ -275,17 +275,9 @@ pub fn captures_dir() -> PathBuf {
     crate::handoff::default_captures_dir()
 }
 
-/// Upstream defaults to `~/Library/Application Support/scrawl/captures`; on Linux the XDG data
-/// dir, unless `SCRAWL_CAPTURES_DIR` says otherwise.
-pub fn init_env() {
-    if std::env::var_os("SCRAWL_CAPTURES_DIR").is_none() {
-        let dir = dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("scrawl/captures");
-        // SAFETY: called first thing in `main`, before any thread starts.
-        unsafe { std::env::set_var("SCRAWL_CAPTURES_DIR", dir) };
-    }
-}
+/// Kept for callers; `handoff::builtin_captures_dir` now defaults to the XDG data dir on Linux
+/// directly, so `"capturesDir"` in `config.json` works without `SCRAWL_CAPTURES_DIR` overriding it.
+pub fn init_env() {}
 
 fn current_mods() -> Mods {
     let lua = r#"local function d(k) local ok, r = pcall(hl.is_key_down, k); return (ok and r) and "1" or "0" end

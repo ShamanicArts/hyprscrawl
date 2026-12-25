@@ -373,8 +373,7 @@ fn run(
         (fr.width * fr.scale) as f32,
         (fr.height * fr.scale) as f32,
     );
-    let k = (vw.min(vh) / 800.0).max(vw.max(vh) / 1280.0).clamp(1.0, 2.0);
-    let size_video = (vw.min(vh) * 0.0065).clamp(4.2, 6.0) * k;
+    let (_, size_video, _) = crate::render::annotation_sizes(vw, vh);
     let size = size_video * px_per_lp / fr.scale.max(1.0) as f32;
 
     let started = Instant::now();
