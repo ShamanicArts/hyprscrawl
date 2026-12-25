@@ -184,7 +184,7 @@ pub struct Monitor {
     pub transform: i64,
     #[serde(default)]
     pub focused: bool,
-    #[serde(rename = "activeWorkspace")]
+    #[serde(rename = "activeWorkspace", default)]
     pub active_workspace: WorkspaceRef,
     #[serde(rename = "specialWorkspace", default)]
     pub special_workspace: Option<WorkspaceRef>,
@@ -192,9 +192,48 @@ pub struct Monitor {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct WorkspaceRef {
-    pub id: i64,
+    /// Present on all workspaces in Hyprland ≤ 0.56, and only on numbered workspaces in ≥ 0.57
+    /// (empty, special, and named workspaces omit `id` and use `address` + `type`).
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub address: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
     #[serde(default)]
     pub name: String,
+}
+
+impl WorkspaceRef {
+    /// True for an unset `specialWorkspace` slot (`{"id": 0, "name": ""}` on ≤ 0.56, or
+    /// `{"address": "", "type": "", "name": ""}` on ≥ 0.57).
+    pub fn is_empty(&self) -> bool {
+        self.address.is_empty() && self.name.is_empty() && self.id.is_none_or(|id| id == 0)
+    }
+
+    pub fn is_special(&self) -> bool {
+        if !self.kind.is_empty() {
+            self.kind == "special"
+        } else {
+            self.name.starts_with("special:") || self.id.is_some_and(|id| id < 0)
+        }
+    }
+
+    pub fn same_as(&self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        if !self.address.is_empty() && !other.address.is_empty() {
+            return self.address == other.address;
+        }
+        if let (Some(a), Some(b)) = (self.id, other.id)
+            && a != 0
+            && b != 0
+        {
+            return a == b;
+        }
+        !self.name.is_empty() && self.name == other.name
+    }
 }
 
 impl Monitor {
@@ -259,28 +298,38 @@ pub fn clients() -> Result<Vec<Client>> {
     json("clients")
 }
 
-/// Mapped windows on the visible workspaces, front to back (fullscreen, then pinned/floating,
-/// then tiled; most recently focused first within each).
+/// Mapped windows on the visible workspaces, front to back (fullscreen, then special, then
+/// pinned/floating, then tiled; most recently focused first within each).
 pub fn visible_clients() -> Result<Vec<Client>> {
-    let mons = monitors()?;
-    let visible: Vec<i64> = mons
+    Ok(filter_visible_clients(&monitors()?, clients()?))
+}
+
+fn filter_visible_clients(mons: &[Monitor], clients: Vec<Client>) -> Vec<Client> {
+    let visible: Vec<&WorkspaceRef> = mons
         .iter()
         .flat_map(|m| {
-            let mut v = vec![m.active_workspace.id];
+            let mut v = Vec::new();
+            if !m.active_workspace.is_empty() {
+                v.push(&m.active_workspace);
+            }
             if let Some(s) = &m.special_workspace
-                && s.id != 0
+                && !s.is_empty()
             {
-                v.push(s.id);
+                v.push(s);
             }
             v
         })
         .collect();
-    let mut cs: Vec<Client> = clients()?
+    let mut cs: Vec<Client> = clients
         .into_iter()
-        .filter(|c| c.mapped && !c.hidden && (c.pinned || visible.contains(&c.workspace.id)))
+        .filter(|c| {
+            c.mapped
+                && !c.hidden
+                && (c.pinned || visible.iter().any(|w| w.same_as(&c.workspace)))
+        })
         .collect();
     let fs = |c: &Client| c.fullscreen.as_i64().unwrap_or(0) > 0 || c.fullscreen.as_bool() == Some(true);
-    let special = |c: &Client| c.workspace.id < 0;
+    let special = |c: &Client| c.workspace.is_special();
     cs.sort_by_key(|c| {
         (
             !fs(c),
@@ -289,7 +338,7 @@ pub fn visible_clients() -> Result<Vec<Client>> {
             c.focus_history_id,
         )
     });
-    Ok(cs)
+    cs
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -337,4 +386,84 @@ pub fn lua_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hyprland_057_workspaces_without_id() {
+        let mons: Vec<Monitor> = serde_json::from_str(
+            r#"[
+              {
+                "id": 0, "name": "DP-2", "width": 1920, "height": 1080, "x": 0, "y": 0, "scale": 1,
+                "activeWorkspace": { "address": "2", "id": 2, "type": "normal", "name": "2" },
+                "specialWorkspace": { "address": "", "type": "", "name": "" }
+              },
+              {
+                "id": 1, "name": "HDMI-A-2", "width": 2560, "height": 1440, "x": 1920, "y": 0, "scale": 1,
+                "activeWorkspace": { "address": "name:work", "type": "named", "name": "work" },
+                "specialWorkspace": { "address": "special:quake", "type": "special", "name": "special:quake" }
+              }
+            ]"#,
+        )
+        .expect("0.57 monitors JSON");
+
+        let clients: Vec<Client> = serde_json::from_str(
+            r#"[
+              { "address": "0x1", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "address": "2", "id": 2, "type": "normal", "name": "2" }, "class": "normal-vis" },
+              { "address": "0x2", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "address": "name:work", "type": "named", "name": "work" }, "class": "named-vis" },
+              { "address": "0x3", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "address": "special:quake", "type": "special", "name": "special:quake" }, "class": "special-vis" },
+              { "address": "0x4", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "address": "special:other", "type": "special", "name": "special:other" }, "class": "special-hidden" },
+              { "address": "0x5", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "address": "9", "id": 9, "type": "normal", "name": "9" }, "class": "other-ws" }
+            ]"#,
+        )
+        .expect("0.57 clients JSON");
+
+        let vis = filter_visible_clients(&mons, clients);
+        let classes: Vec<&str> = vis.iter().map(|c| c.class.as_str()).collect();
+        // Special workspace sorts in front of normal/named workspaces; non-visible workspaces are excluded.
+        assert_eq!(classes, vec!["special-vis", "normal-vis", "named-vis"]);
+    }
+
+    #[test]
+    fn parses_hyprland_056_workspaces_with_numeric_ids() {
+        let mons: Vec<Monitor> = serde_json::from_str(
+            r#"[
+              {
+                "id": 0, "name": "DP-2", "width": 1920, "height": 1080, "x": 0, "y": 0, "scale": 1,
+                "activeWorkspace": { "id": 2, "name": "2" },
+                "specialWorkspace": { "id": 0, "name": "" }
+              },
+              {
+                "id": 1, "name": "HDMI-A-2", "width": 2560, "height": 1440, "x": 1920, "y": 0, "scale": 1,
+                "activeWorkspace": { "id": 3, "name": "3" },
+                "specialWorkspace": { "id": -98, "name": "special:magic" }
+              }
+            ]"#,
+        )
+        .expect("0.56 monitors JSON");
+
+        let clients: Vec<Client> = serde_json::from_str(
+            r#"[
+              { "address": "0x1", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "id": 2, "name": "2" }, "class": "ws2" },
+              { "address": "0x2", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "id": -98, "name": "special:magic" }, "class": "magic" },
+              { "address": "0x3", "mapped": true, "hidden": false, "at": [0, 0], "size": [100, 100],
+                "workspace": { "id": -99, "name": "special:other" }, "class": "other-special" }
+            ]"#,
+        )
+        .expect("0.56 clients JSON");
+
+        let vis = filter_visible_clients(&mons, clients);
+        let classes: Vec<&str> = vis.iter().map(|c| c.class.as_str()).collect();
+        assert_eq!(classes, vec!["magic", "ws2"]);
+    }
 }

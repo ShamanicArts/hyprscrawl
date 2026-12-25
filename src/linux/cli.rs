@@ -128,6 +128,16 @@ fn doctor() -> Result<()> {
             row(true, "Hyprland", format!("{ver} ({})", &sig[sig.len().saturating_sub(24)..]));
             let lua = hypr::eval("return 1").is_ok();
             row(lua, "Lua eval (≥ 0.55)", if lua { "ok".into() } else { "hyprctl eval failed: Hyprland ≥ 0.55 with a Lua config is required".into() });
+            match hypr::monitors() {
+                Ok(mons) => {
+                    let names: Vec<&str> = mons.iter().map(|m| m.name.as_str()).collect();
+                    row(!mons.is_empty(), "Hyprland monitors", if mons.is_empty() { "none".into() } else { names.join(", ") });
+                }
+                Err(e) => row(false, "Hyprland monitors", format!("{e:#}")),
+            }
+            if let Err(e) = hypr::clients() {
+                row(false, "Hyprland clients", format!("{e:#}"));
+            }
         }
         Err(e) => row(false, "Hyprland", format!("{e:#}")),
     }
